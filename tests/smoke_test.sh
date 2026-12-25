@@ -21,6 +21,11 @@ SERVER_PID=""
 PORT=""
 declare -A CPID CFD
 
+# Start of a server log line, for grep -E: "HH:MM:SS  LEVEL  message" with LEVEL
+# padded to five characters (see log() in src/server.cpp).
+LOG_INFO='^[0-9]{2}:[0-9]{2}:[0-9]{2}  INFO   '
+LOG_WARN='^[0-9]{2}:[0-9]{2}:[0-9]{2}  WARN   '
+
 # ── tiny helpers ─────────────────────────────────────────────────────────────
 pass() { echo "  PASS: $1"; PASSES=$((PASSES + 1)); }
 fail() { echo "  FAIL: $1"; FAILS=$((FAILS + 1)); }
@@ -168,7 +173,7 @@ run_once() {
     check "carol joined" start_client carol 5
     check "server logged three raw connections" wait_for_count "$T/server.log" " connected" 3 3
     check "log line: 'carol joined from 127.0.0.1:port (3 online)'" \
-        wait_for_re "$T/server.log" 'INFO\] carol joined from 127\.0\.0\.1:[0-9]+ \(3 online\)$' 3
+        wait_for_re "$T/server.log" "$LOG_INFO"'carol joined from 127\.0\.0\.1:[0-9]+ \(3 online\)$' 3
 
     echo "── 2: welcome line and join notices"
     check "alice is welcomed (online: just her)" wait_for "$T/out_alice" "*** Welcome to TermiChat, alice! Online (1): alice" 3
@@ -283,7 +288,7 @@ run_once() {
         wait_for_count "$T/server.log" " private message (" 6 3
     check "...and not one more" test "$(grep -acF " private message (" "$T/server.log")" -eq 6
     check "log line carries only metadata: 'alice -> bob private message (10 bytes)'" \
-        wait_for_re "$T/server.log" 'INFO\] alice -> bob private message \(10 bytes\)$' 3
+        wait_for_re "$T/server.log" "$LOG_INFO"'alice -> bob private message \(10 bytes\)$' 3
     check "the server log never contains private text" bash -c \
         '! grep -aqE "secret one|via upper|got it|pipes|café|red!|xxxxxxxx" "$1"' _ "$T/server.log"
     say bob "marker-6c"
@@ -313,7 +318,7 @@ run_once() {
     else
         fail "rex did not exit on EOF"
     fi
-    check "server logged rex's quit" wait_for_re "$T/server.log" 'INFO\] rex left \(quit\)' 3
+    check "server logged rex's quit" wait_for_re "$T/server.log" "$LOG_INFO"'rex left \(quit\)' 3
 
     echo "── 7: same name in a different case is refused"
     launch_client dup 7 ALICE
@@ -325,7 +330,7 @@ run_once() {
     close_stdin dup
     check "the client says 'already taken'" contains dup "already taken"
     check "server logged '<ip:port> rejected: Username already taken'" \
-        wait_for_re "$T/server.log" 'WARN\] 127\.0\.0\.1:[0-9]+ rejected: Username already taken$' 3
+        wait_for_re "$T/server.log" "$LOG_WARN"'127\.0\.0\.1:[0-9]+ rejected: Username already taken$' 3
     check "alice is still the owner of the name" alive "${CPID[alice]}"
 
     echo "── 8: invalid and reserved names are refused by the server (raw JOIN frames)"
@@ -386,8 +391,8 @@ run_once() {
     check "carol printed no 'Server closed'" not_contains carol "Server closed"
     check "alice saw '*** carol left the chat'" wait_for "$T/out_alice" "*** carol left the chat" 3
     check "bob saw '*** carol left the chat'" wait_for "$T/out_bob" "*** carol left the chat" 3
-    check "server logged '[INFO] carol left (quit) (n online)'" \
-        wait_for_re "$T/server.log" 'INFO\] carol left \(quit\) \([0-9]+ online\)$' 3
+    check "server logged 'INFO   carol left (quit) (n online)'" \
+        wait_for_re "$T/server.log" "$LOG_INFO"'carol left \(quit\) \([0-9]+ online\)$' 3
 
     echo "── 11: stdin EOF (Ctrl+D) behaves like /quit"
     check "erin joined" start_client erin 7
@@ -399,12 +404,12 @@ run_once() {
     fi
     check "erin printed no 'Server closed'" not_contains erin "Server closed"
     check "alice saw '*** erin left the chat'" wait_for "$T/out_alice" "*** erin left the chat" 3
-    check "server logged erin's quit" wait_for_re "$T/server.log" 'INFO\] erin left \(quit\)' 3
+    check "server logged erin's quit" wait_for_re "$T/server.log" "$LOG_INFO"'erin left \(quit\)' 3
 
     echo "── 12: kill -9 of bob: the others get a 'lost connection' notice"
     kill -9 "${CPID[bob]}"; { wait "${CPID[bob]}"; } 2>/dev/null; close_stdin bob
     check "alice saw '*** bob lost connection'" wait_for "$T/out_alice" "*** bob lost connection" 3
-    check "server logged a WARN for bob's departure" wait_for_re "$T/server.log" 'WARN\] bob left \(' 3
+    check "server logged a WARN for bob's departure" wait_for_re "$T/server.log" "$LOG_WARN"'bob left \(' 3
     check "server process still alive" alive "$SERVER_PID"
     check "dave joined after the kill" start_client dave 6
     check "dave's welcome shows only the survivors" wait_for "$T/out_dave" "*** Welcome to TermiChat, dave! Online (2): alice, dave" 3
@@ -502,17 +507,22 @@ run_once() {
     after=$(grep -acF " connected" "$T/server.log")
     check "bad usernames were refused locally (no connection was made)" test "$before" -eq "$after"
 
-    echo "── 15: server killed with SIGTERM while clients are connected"
+    echo "── 15: SIGTERM while clients are connected: graceful shutdown"
     kill -TERM "$SERVER_PID"
     for c in alice dave; do
         if wait_exit "${CPID[$c]}" 3; then
-            check "client $c exit code is 1 (got $EXIT_CODE)" test "$EXIT_CODE" -eq 1
+            check "client $c exit code is 0 (got $EXIT_CODE)" test "$EXIT_CODE" -eq 0
         else
-            fail "client $c did not exit within 3 s of the server dying"
+            fail "client $c did not exit within 3 s of the server shutting down"
         fi
-        check "client $c printed 'Server closed'" contains "$c" "Server closed"
+        check "client $c printed 'Server shut down'" contains "$c" "*** Server shut down"
     done
-    { wait "$SERVER_PID"; } 2>/dev/null
+    if wait_exit "$SERVER_PID" 3; then
+        check "server exit code is 0 (got $EXIT_CODE)" test "$EXIT_CODE" -eq 0
+    else
+        fail "server did not exit within 3 s of SIGTERM"
+    fi
+    check "server logged 'Server stopped.'" wait_for_re "$T/server.log" "$LOG_INFO"'Server stopped\. ' 3
 
     cleanup_run
     if (( FAILS == before_fail )); then echo "  Run result: all checks passed"
